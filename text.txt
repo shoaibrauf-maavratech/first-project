@@ -1,0 +1,179 @@
+Here’s the “Airbnb-style reply-to-email” setup for CHBO using SendGrid Inbound Parse, end-to-end.
+
+Architecture (what you’re building)
+
+CHBO sends an email notification to a host/guest.
+
+That email includes a Reply-To address like:
+t_<token>@reply.mychbo.com
+
+When the user hits Reply, the email goes to reply.mychbo.com.
+
+SendGrid Inbound Parse receives it (via MX) and POSTs the parsed email to your CHBO webhook.
+
+CHBO uses the <token> to find the conversation/thread, validates the sender, stores the message, and notifies the other party.
+
+SendGrid’s Inbound Parse is exactly meant for “receive email → parse it → send it to your URL.”
+
+Step 1) Pick an inbound subdomain (do NOT use your main MX)
+
+Use something like:
+
+reply.mychbo.com (recommended)
+
+or inbound.mychbo.com
+
+This subdomain should be dedicated to parsing inbound replies. SendGrid explicitly recommends using a hostname that serves no other purpose besides parsing incoming email.
+
+Step 2) Add the MX record (DNS)
+
+In your DNS provider, add:
+
+Type: MX
+
+Host/Name: reply (or whatever subdomain you picked)
+
+Priority: 10
+
+Value: mx.sendgrid.net
+
+Example result:
+
+reply.mychbo.com MX 10 mx.sendgrid.net
+
+Important: you are not changing mychbo.com’s main MX—only this subdomain.
+
+Step 3) Create the Inbound Parse setting in SendGrid
+
+In SendGrid:
+Settings → Inbound Parse → “Add Host & URL”
+
+Set:
+
+Hostname: reply (or inbound)
+
+Domain: mychbo.com
+
+Destination URL: https://api.mychbo.com/webhooks/sendgrid/inbound-parse
+
+This is the core “Add host & URL + destination webhook” flow SendGrid documents.
+
+Optional toggles (useful):
+
+“Check incoming emails for spam” (nice-to-have)
+
+“POST the raw, full MIME message” (helpful if you want to re-parse yourself for edge cases).
+
+Step 4) Build the CHBO webhook endpoint (multipart/form-data)
+
+SendGrid Inbound Parse sends data as multipart/form-data (because attachments arrive as file parts).
+
+Your endpoint should:
+
+Accept multipart
+
+Read fields like to, from, subject, text, html, headers
+
+Handle attachments (store in S3, etc.)
+
+Token extraction logic
+If inbound email is sent to:
+
+t_8f3b...@reply.mychbo.com
+
+Then:
+
+token = localpart (e.g., t_8f3b...)
+
+Lookup token → conversation/thread id + expected participant(s)
+
+Step 5) Generate Reply-To addresses per thread/message
+
+When CHBO sends an email notification, you set headers like:
+
+From: CHBO <no-reply@mychbo.com>
+
+To: Host email
+
+Reply-To: t_<token>@reply.mychbo.com
+
+Where <token> is a random, unguessable string (store it in DB with):
+
+thread_id
+
+recipient_user_id (or allowed_sender list)
+
+created_at / expires_at
+
+last_message_id (optional)
+
+This is what Airbnb is doing with their long @reply.airbnb.com address—same concept.
+
+Pro tip: Rotate tokens per message (more secure) OR per thread (simpler). Per-message is best.
+
+Step 6) Security (don’t skip this)
+
+You want to protect against random internet POSTs + spoofed senders.
+
+A) Verify the webhook is actually from SendGrid
+
+SendGrid supports Inbound Parse webhook signature verification, and it’s slightly different because the payload is multipart/form-data.
+
+(Implementation details depend on your stack, but the rule is: validate the signature using SendGrid’s public key / signature headers.)
+
+B) Validate the email sender belongs in the thread
+
+Even with a valid token, you should enforce:
+
+from email matches the expected participant(s) for that token/thread
+
+otherwise reject/quarantine
+
+C) Token expiry
+
+Set token TTL (example: 30–90 days). If expired, reply with a “Please log in to respond” flow.
+
+Step 7) Threading + “strip the quoted history”
+
+Inbound replies include quoted history. Your pipeline should:
+
+Prefer text body if present; otherwise convert html → text
+
+Strip quoted content (“On Tue, X wrote…”, > blocks)
+
+Store the clean body + original raw mime (optional) for audit
+
+Step 8) Attachments
+
+Inbound Parse can deliver attachments as parts.
+Best practice:
+
+Save to object storage (S3)
+
+Link attachment records to the message in CHBO
+
+Virus scan if you allow arbitrary uploads
+
+Step 9) Testing checklist
+
+In SendGrid Inbound Parse, your host+URL is saved.
+
+DNS MX for reply.mychbo.com points to mx.sendgrid.net.
+
+Send a test email to: anything@reply.mychbo.com
+
+Confirm your webhook receives POST.
+
+Now test the real flow: send a CHBO email with Reply-To = t_<token>@reply.mychbo.com, reply to it, verify it lands in the thread.
+
+CHBO-specific “good defaults” (what I’d implement)
+
+Per-message token that maps to (thread_id, sender_user_id, recipient_user_id, message_id)
+
+Reject if token valid but sender doesn’t match
+
+Store: cleaned body + original headers + raw mime (optional)
+
+Attachment allowlist (pdf/jpg/png) + virus scan
+
+If token expired: auto-reply “Please respond inside CHBO” with a deep link to the thread
